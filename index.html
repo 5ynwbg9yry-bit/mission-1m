@@ -96,6 +96,17 @@ footer{font-size:12px;color:var(--faint);text-align:center;margin-top:24px;line-
 .cand .d{font-size:14px;color:var(--dim);margin-top:4px}
 @media(max-width:800px){.flow{grid-template-columns:1fr}.flow .arrow{transform:rotate(90deg);height:16px}}
 
+.chartbar{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 10px}
+.segs{display:flex;flex-wrap:wrap;gap:6px}
+.seg{background:var(--card);border:1px solid var(--line);border-radius:999px;padding:4px 11px;color:var(--dim);font:inherit;font-size:13px;cursor:pointer;line-height:1.3}
+.seg.on{color:var(--accent);border-color:var(--accent);font-weight:600}
+.seg:hover{color:var(--txt)}
+.chartbox{height:360px;width:100%;position:relative}
+@media(max-width:640px){.chartbox{height:280px}}
+.chartcap{margin-top:12px;font-size:15px;color:var(--txt);line-height:1.45}
+.legend{display:flex;flex-wrap:wrap;gap:6px 14px;margin-top:8px;font-size:12px;color:var(--dim)}
+.legend i{display:inline-block;width:12px;height:2px;border-radius:1px;margin-right:6px;vertical-align:middle;position:relative;top:-2px}
+
 </style>
 </head>
 <body>
@@ -123,6 +134,21 @@ footer{font-size:12px;color:var(--faint);text-align:center;margin-top:24px;line-
     </div>
   </section>
 
+
+
+  <section class="card" id="priceCard">
+    <h2>Live chart <span id="priceAge"></span></h2>
+    <div class="chartbar">
+      <div class="segs" id="coinTabs" role="tablist" aria-label="Market"></div>
+      <div class="segs" id="tfTabs" role="tablist" aria-label="Timeframe">
+        <button type="button" class="seg on" data-tf="5m">5m</button>
+        <button type="button" class="seg" data-tf="15m">15m</button>
+      </div>
+    </div>
+    <div class="chartbox" id="priceChart"></div>
+    <div class="chartcap" id="chartCap">Loading the chart…</div>
+    <div class="legend" id="chartLegend"></div>
+  </section>
 
   <section class="card" id="ladderCard">
     <h2>The goal ladder <span id="ladderPct"></span></h2>
@@ -283,10 +309,12 @@ footer{font-size:12px;color:var(--faint);text-align:center;margin-top:24px;line-
   <footer>
     Wallet <a id="walletLink" target="_blank" rel="noopener"></a> · <a id="planLink" target="_blank" rel="noopener">Battle plan</a><br>
     Balances read directly from Solana and prices from Jupiter, refreshed every few seconds in your browser.<br>
+    Price candles come from Coinbase, with Binance as a backup, and from GeckoTerminal for Solana coins.<br>
     Reasoning and trades published from the trading box. <span id="pubInfo"></span>
   </footer>
 </div>
 
+<script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.3/dist/lightweight-charts.standalone.production.js"></script>
 <script>
 "use strict";
 const GIST_ID="66ea403f3f83e94518df2eb00b6d7ddb", GIST_USER="5ynwbg9yry-bit";
@@ -703,6 +731,7 @@ function renderData(){
   renderSystem(prevTotal);
   seedTokensFromGist();
   if(prevTotal==null)tick();else renderLive();
+  if(typeof refreshPriceChart==="function"){renderCoinTabs();const key=tv.coin+":"+tv.tf;if(tv.cache[key]&&tv.series)drawPriceChart(chartCoins().find(c=>c.id===tv.coin)||TV_MAJORS[0], tv.cache[key]);}
 }
 function renderFeed(){
   const acts=D.activity||[];$("actCount").textContent=acts.length?`${Math.min(shown,acts.length)} of ${acts.length}`:"";
@@ -723,7 +752,483 @@ function status(){
   if(D&&$("sysScan")) renderSystem(prevTotal);
 }
 fetchData();setInterval(fetchData,DATA_MS);setInterval(tick,BAL_MS);setInterval(status,1000);
-document.addEventListener("visibilitychange",()=>{if(!document.hidden){fetchData();tick()}});
+document.addEventListener("visibilitychange",()=>{if(!document.hidden){fetchData();tick();if(typeof refreshPriceChart==="function")refreshPriceChart(false);}});
+
+// ---------- live price chart (majors + open/focus memecoins) ----------
+const TV_MAJORS=[
+  {id:"SOL", product:"SOL-USD", binance:"SOLUSDT", kind:"major"},
+  {id:"BTC", product:"BTC-USD", binance:"BTCUSDT", kind:"major"},
+  {id:"ETH", product:"ETH-USD", binance:"ETHUSDT", kind:"major"}
+];
+const NY="America/New_York", PRICE_MS=45000;
+let tv={chart:null, series:null, lines:[], coin:"SOL", tf:"5m", cache:{}, pool:{}, lastOk:0, fitted:null, themeDark:null};
+
+function cssVar(name){return getComputedStyle(document.documentElement).getPropertyValue(name).trim()}
+function isDark(){return matchMedia("(prefers-color-scheme: dark)").matches}
+function tvColors(){
+  const dark=isDark();
+  return {
+    bg:cssVar("--card")||(dark?"#1c1c1a":"#fff"),
+    text:cssVar("--dim")||(dark?"#9c9a92":"#76746d"),
+    line:cssVar("--line")||(dark?"#2c2b28":"#e7e6e1"),
+    up:cssVar("--green")||(dark?"#4ade80":"#1f8a4c"),
+    down:cssVar("--red")||(dark?"#fb923c":"#c2410c"),
+    accent:cssVar("--accent")||(dark?"#7aa2ff":"#2f5bd3"),
+    pdh:dark?"#fbbf24":"#b45309",
+    pdl:dark?"#4ade80":"#157a42",
+    week:dark?"#fdba74":"#9a3412",
+    ib:dark?"#7aa2ff":"#2f5bd3",
+    vp:dark?"#c4b5fd":"#7c3aed",
+    supply:dark?"#fb923c":"#c2410c",
+    demand:dark?"#4ade80":"#1f8a4c",
+    stop:dark?"#fb923c":"#c2410c",
+    target:dark?"#4ade80":"#1f8a4c",
+    liq:dark?"#fb7185":"#9f1239"
+  };
+}
+function tvPrecision(price){
+  const p=Math.abs(+price||0);
+  if(p>=100) return {precision:2, minMove:0.01};
+  if(p>=10) return {precision:3, minMove:0.001};
+  if(p>=1) return {precision:4, minMove:0.0001};
+  if(p>=0.01) return {precision:6, minMove:0.000001};
+  if(p>=0.0001) return {precision:8, minMove:1e-8};
+  return {precision:10, minMove:1e-10};
+}
+function fmtLevel(n){
+  if(n==null||!isFinite(n)) return "—";
+  const a=Math.abs(n);
+  if(a>=1000) return Number(n).toLocaleString("en-US",{maximumFractionDigits:2});
+  if(a>=1) return Number(n).toLocaleString("en-US",{minimumFractionDigits:2, maximumFractionDigits:a>=100?2:3});
+  return String(Number(n).toPrecision(a>=0.01?4:6)).replace(/(\.\d*?)0+$/,"$1").replace(/\.$/,"");
+}
+function dedupeBars(bars){
+  const m=new Map();
+  (bars||[]).forEach(b=>{ if(b&&isFinite(b.time)&&isFinite(b.open)&&isFinite(b.high)&&isFinite(b.low)&&isFinite(b.close)) m.set(b.time,b); });
+  return [...m.values()].sort((a,b)=>a.time-b.time);
+}
+function nyClock(ms){
+  const parts=new Intl.DateTimeFormat("en-US",{timeZone:NY, year:"numeric", month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", hourCycle:"h23"}).formatToParts(new Date(ms));
+  const g={}; for(const p of parts) if(p.type!=="literal") g[p.type]=p.value;
+  return {date:`${g.year}-${g.month}-${g.day}`, minutes:+g.hour*60 + +g.minute};
+}
+function nyWeekday(dateStr){
+  // dateStr is YYYY-MM-DD in NY. Construct a noon UTC guess and read weekday in NY.
+  const d=new Date(dateStr+"T16:00:00Z");
+  return new Intl.DateTimeFormat("en-US",{timeZone:NY, weekday:"short"}).format(d);
+}
+function computeLevels(candles){
+  const out={};
+  if(!candles||!candles.length) return out;
+  const now=nyClock(Date.now());
+  const byDate={};
+  for(const c of candles){
+    const k=nyClock(c.time*1000).date;
+    (byDate[k]||(byDate[k]=[])).push(c);
+  }
+  const dates=Object.keys(byDate).sort();
+  const prev=dates.filter(d=>d<now.date).pop();
+  if(prev){
+    const rows=byDate[prev];
+    out.prev_day_high=Math.max(...rows.map(c=>c.high));
+    out.prev_day_low=Math.min(...rows.map(c=>c.low));
+    out.prev_day=prev;
+  }
+  const today=byDate[now.date]||[];
+  const ib=today.filter(c=>{
+    const t=nyClock(c.time*1000).minutes;
+    return t>=9*60+30 && t<10*60+30;
+  });
+  if(ib.length){
+    out.ib_high=Math.max(...ib.map(c=>c.high));
+    out.ib_low=Math.min(...ib.map(c=>c.low));
+    out.ib_mid=(out.ib_high+out.ib_low)/2;
+    out.ib_date=now.date;
+    out.ib_forming=now.minutes<10*60+30;
+  }
+  // Previous completed Mon–Sun week, if we have enough bars
+  const earlier=dates.filter(d=>d<now.date);
+  if(earlier.length){
+    let lastSun=null;
+    for(let i=earlier.length-1;i>=0;i--){
+      if(nyWeekday(earlier[i])==="Sun"){ lastSun=earlier[i]; break; }
+    }
+    if(lastSun){
+      const week=earlier.filter(d=>d<=lastSun && d>=addDays(lastSun,-6));
+      if(week.length){
+        const rows=week.flatMap(d=>byDate[d]);
+        out.week_high=Math.max(...rows.map(c=>c.high));
+        out.week_low=Math.min(...rows.map(c=>c.low));
+      }
+    }
+  }
+  return out;
+}
+function addDays(dateStr, n){
+  const [y,m,d]=dateStr.split("-").map(Number);
+  const dt=new Date(Date.UTC(y, m-1, d+n));
+  return dt.toISOString().slice(0,10);
+}
+function mergeLevels(coin, computed){
+  const pub=((D&&D.status&&D.status.majors_levels)||{})[coin]||{};
+  const out={...computed};
+  for(const k of ["prev_day_high","prev_day_low","week_high","week_low","vah","val","poc","ib_high","ib_low","ib_mid","ib_date","supply","demand"]){
+    const v=pub[k];
+    if(v==null||v==="") continue;
+    if(Array.isArray(v)&&!v.length) continue;
+    out[k]=v;
+  }
+  return out;
+}
+function escapeRe(s){return String(s).replace(/[.*+?^${}()|[\]\\]/g,"\\$&")}
+function mentions(text, sym){return new RegExp("\\b"+escapeRe(sym)+"\\b","i").test(text||"")}
+function chartCoins(){
+  const list=TV_MAJORS.map(m=>({...m}));
+  const seen=new Set(list.map(c=>c.id));
+  const add=(sym, mint, pool)=>{
+    const id=String(sym||"").toUpperCase().replace(/[^A-Z0-9]/g,"").slice(0,16);
+    if(!id||seen.has(id)||TV_MAJORS.some(m=>m.id===id)) return;
+    if(!mint&&!pool) return;
+    seen.add(id);
+    list.push({id, mint, pool, kind:"meme"});
+  };
+  for(const p of (D&&D.positions)||[]) add(p.symbol, p.mint, p.pool);
+  const focus=((D&&D.status&&D.status.chart_focus)||{});
+  if(focus.symbol) add(focus.symbol, focus.mint, focus.pool);
+  const bits=[focus.symbol, D&&D.status&&D.status.current_focus, D&&D.status&&D.status.current_why, D&&D.status&&D.status.next_step].join(" ");
+  for(const w of (D&&D.watchlist)||[]){
+    if(w.symbol && mentions(bits, w.symbol)) add(w.symbol, w.mint, w.pool);
+  }
+  return list;
+}
+function pickDefaultCoin(){
+  const coins=chartCoins();
+  const open=(D&&D.positions||[])[0];
+  if(open&&open.symbol&&coins.some(c=>c.id===String(open.symbol).toUpperCase())) return String(open.symbol).toUpperCase();
+  const perp=(perps||[])[0];
+  if(perp&&perp.asset&&coins.some(c=>c.id===String(perp.asset).toUpperCase())) return String(perp.asset).toUpperCase();
+  const focus=D&&D.status&&D.status.chart_focus&&D.status.chart_focus.symbol;
+  if(focus&&coins.some(c=>c.id===String(focus).toUpperCase())) return String(focus).toUpperCase();
+  return "SOL";
+}
+function renderCoinTabs(){
+  const box=$("coinTabs"); if(!box) return;
+  const coins=chartCoins();
+  if(!coins.some(c=>c.id===tv.coin)) tv.coin=pickDefaultCoin();
+  box.innerHTML=coins.map(c=>`<button type="button" class="seg${c.id===tv.coin?" on":""}" data-coin="${esc(c.id)}">${esc(c.id)}</button>`).join("");
+}
+
+async function fetchCoinbase(product, gran, want){
+  const out=[];
+  let end=Math.floor(Date.now()/1000);
+  const span=gran*300;
+  let guard=0;
+  while(out.length<want && guard++<6){
+    const start=end-span;
+    const url=`https://api.exchange.coinbase.com/products/${encodeURIComponent(product)}/candles?granularity=${gran}&start=${new Date(start*1000).toISOString()}&end=${new Date(end*1000).toISOString()}`;
+    const r=await fetch(url,{cache:"no-store"});
+    if(!r.ok) throw new Error("coinbase "+r.status);
+    const rows=await r.json();
+    if(!Array.isArray(rows)||!rows.length) break;
+    for(const row of rows){
+      out.push({time:+row[0], open:+row[3], high:+row[2], low:+row[1], close:+row[4], volume:+row[5]});
+    }
+    const oldest=Math.min(...rows.map(r=>+r[0]));
+    if(oldest>=end || rows.length<5) break;
+    end=oldest-gran;
+  }
+  return dedupeBars(out);
+}
+async function fetchBinance(symbol, interval, limit){
+  const url=`https://data-api.binance.vision/api/v3/klines?symbol=${encodeURIComponent(symbol)}&interval=${interval}&limit=${Math.min(limit||1000,1000)}`;
+  const r=await fetch(url,{cache:"no-store"});
+  if(!r.ok) throw new Error("binance "+r.status);
+  const rows=await r.json();
+  return dedupeBars(rows.map(r=>({time:Math.floor(r[0]/1000), open:+r[1], high:+r[2], low:+r[3], close:+r[4], volume:+r[5]})));
+}
+async function resolvePool(mint){
+  if(tv.pool[mint]) return tv.pool[mint];
+  const r=await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/tokens/${encodeURIComponent(mint)}/pools?page=1`,{headers:{Accept:"application/json"},cache:"no-store"});
+  if(!r.ok) throw new Error("gt pools "+r.status);
+  const j=await r.json();
+  let best=null, bestLiq=-1;
+  for(const p of j.data||[]){
+    const a=p.attributes||{};
+    const liq=parseFloat(a.reserve_in_usd||0);
+    if(a.address && liq>bestLiq){ best=a.address; bestLiq=liq; }
+  }
+  if(!best) throw new Error("no pool");
+  tv.pool[mint]=best;
+  return best;
+}
+async function fetchGecko(pool, tf){
+  const agg=tf==="15m"?15:5;
+  const url=`https://api.geckoterminal.com/api/v2/networks/solana/pools/${encodeURIComponent(pool)}/ohlcv/minute?aggregate=${agg}&limit=1000`;
+  const r=await fetch(url,{headers:{Accept:"application/json"},cache:"no-store"});
+  if(!r.ok) throw new Error("gt ohlcv "+r.status);
+  const j=await r.json();
+  const list=j.data?.attributes?.ohlcv_list||[];
+  return dedupeBars(list.map(r=>({time:+r[0], open:+r[1], high:+r[2], low:+r[3], close:+r[4], volume:+r[5]})));
+}
+async function loadMajor(meta, tf){
+  const gran=tf==="15m"?900:300;
+  const interval=tf==="15m"?"15m":"5m";
+  const want=tf==="15m"?400:900;
+  let bars=null;
+  try{ bars=await fetchCoinbase(meta.product, gran, want); }
+  catch(e){ bars=await fetchBinance(meta.binance, interval, 1000); }
+  let hourly=null;
+  try{ hourly=await fetchCoinbase(meta.product, 3600, 300); }
+  catch(e){ try{ hourly=await fetchBinance(meta.binance, "1h", 300); }catch(_){ hourly=bars; } }
+  return {bars, hourly:hourly||bars};
+}
+
+function ensurePriceChart(){
+  const el=$("priceChart");
+  if(!el || typeof LightweightCharts==="undefined") return false;
+  const dark=isDark();
+  if(tv.chart && tv.themeDark===dark) return true;
+  const c=tvColors();
+  if(tv.chart){
+    tv.chart.applyOptions({
+      layout:{background:{color:c.bg}, textColor:c.text},
+      grid:{vertLines:{color:c.line}, horzLines:{color:c.line}},
+      rightPriceScale:{borderColor:c.line},
+      timeScale:{borderColor:c.line}
+    });
+    if(tv.series) tv.series.applyOptions({upColor:c.up, downColor:c.down, borderUpColor:c.up, borderDownColor:c.down, wickUpColor:c.up, wickDownColor:c.down});
+    tv.themeDark=dark;
+    return true;
+  }
+  tv.chart=LightweightCharts.createChart(el,{
+    autoSize:true,
+    layout:{background:{color:c.bg}, textColor:c.text, fontFamily:'-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif', fontSize:12},
+    grid:{vertLines:{color:c.line}, horzLines:{color:c.line}},
+    rightPriceScale:{borderColor:c.line},
+    timeScale:{borderColor:c.line, timeVisible:true, secondsVisible:false},
+    crosshair:{mode:LightweightCharts.CrosshairMode.Normal}
+  });
+  tv.series=tv.chart.addCandlestickSeries({
+    upColor:c.up, downColor:c.down,
+    borderUpColor:c.up, borderDownColor:c.down,
+    wickUpColor:c.up, wickDownColor:c.down
+  });
+  tv.themeDark=dark;
+  if(!tv._themeWatch){
+    tv._themeWatch=true;
+    const mq=matchMedia("(prefers-color-scheme: dark)");
+    mq.addEventListener("change",()=>{ if(tv.chart){ ensurePriceChart(); const key=tv.coin+":"+tv.tf; if(tv.cache[key]) drawPriceChart(chartCoins().find(c=>c.id===tv.coin)||TV_MAJORS[0], tv.cache[key]); }});
+  }
+  return true;
+}
+function clearPriceLines(){
+  if(!tv.series) return;
+  for(const l of tv.lines){ try{ tv.series.removePriceLine(l); }catch(e){} }
+  tv.lines=[];
+}
+function addPriceLine(price, color, title, style){
+  if(price==null||!isFinite(+price)||!tv.series) return null;
+  const line=tv.series.createPriceLine({
+    price:+price, color, lineWidth:1,
+    lineStyle: style==="solid"?LightweightCharts.LineStyle.Solid:style==="dotted"?LightweightCharts.LineStyle.Dotted:LightweightCharts.LineStyle.Dashed,
+    axisLabelVisible:true, title
+  });
+  tv.lines.push(line);
+  return {title, price:+price, color};
+}
+function toSec(v){
+  if(v==null||v==="") return null;
+  if(typeof v==="number") return v>1e12?Math.floor(v/1000):Math.floor(v);
+  const d=Date.parse(v); return isNaN(d)?null:Math.floor(d/1000);
+}
+function bucketTime(ts, tfMin){ return Math.floor(ts/(tfMin*60))*(tfMin*60); }
+function targetPrices(p){
+  const out=[];
+  if(Array.isArray(p.targets)){
+    for(const t of p.targets){
+      const price=typeof t==="number"?t:(t&& (t.price||t.target||t.level));
+      if(price!=null&&isFinite(+price)) out.push({price:+price, label:t.label||t.id||"Target"});
+    }
+  }
+  if(Array.isArray(p.take_profit)){
+    for(const t of p.take_profit){
+      if(t&&t.price!=null&&isFinite(+t.price)) out.push({price:+t.price, label:t.label||t.id||"TP"});
+      else if(t&&t.pct!=null&&p.entry) out.push({price:+p.entry*(1+Number(t.pct)/100), label:t.id||("TP "+t.pct+"%")});
+    }
+  }
+  return out;
+}
+function marksAndTradeLines(coin, bars, tfMin){
+  const c=tvColors();
+  const marks=[];
+  const lines=[];
+  const t0=bars[0].time, t1=bars[bars.length-1].time;
+  const inRange=t=>t!=null && t>=t0-tfMin*60 && t<=t1+tfMin*60;
+  const same=sym=>String(sym||"").toUpperCase()===coin;
+  const pushMark=(ts, side, text)=>{
+    const t=toSec(ts); if(!inRange(t)) return;
+    marks.push({time:bucketTime(t, tfMin), position:side==="entry"?"belowBar":"aboveBar", color:side==="entry"?c.up:c.down, shape:side==="entry"?"arrowUp":"arrowDown", text});
+  };
+  for(const p of (D&&D.positions)||[]){
+    if(!same(p.symbol)) continue;
+    pushMark(p.opened_at, "entry", "Entry");
+    if(p.stop!=null) lines.push(addPriceLine(p.stop, c.stop, "Stop", "solid"));
+    for(const t of targetPrices(p)) lines.push(addPriceLine(t.price, c.target, t.label, "dashed"));
+  }
+  for(const p of (D&&D.closed_positions)||[]){
+    if(!same(p.symbol)) continue;
+    pushMark(p.opened_at, "entry", "Entry");
+    pushMark(p.closed_at, "exit", "Exit");
+  }
+  const meta={}; (D&&D.perps||[]).forEach(p=>{ if(p.position_pubkey) meta[p.position_pubkey]=p; if(p.symbol) meta[String(p.symbol).toUpperCase()]=p; });
+  for(const p of perps||[]){
+    if(!same(p.asset)&&!same(p.symbol)) continue;
+    const m=meta[p.pubkey]||meta[coin]||{};
+    pushMark(m.opened_at, "entry", (p.side||"perp")+" in");
+    if(p.entry!=null) lines.push(addPriceLine(p.entry, c.accent, "Entry", "dotted"));
+    const stop=m.stop||p.stop;
+    if(stop!=null) lines.push(addPriceLine(stop, c.stop, "Stop", "solid"));
+    if(p.liq!=null) lines.push(addPriceLine(p.liq, c.liq, "Liq", "dotted"));
+    for(const t of targetPrices(m)) lines.push(addPriceLine(t.price, c.target, t.label, "dashed"));
+  }
+  // unique mark times: if two marks share a time, keep both by slightly... LWC keeps last per time? It allows one per time. Merge text.
+  const byTime=new Map();
+  for(const mk of marks){
+    const prev=byTime.get(mk.time);
+    if(!prev) byTime.set(mk.time, mk);
+    else prev.text=prev.text+" · "+mk.text;
+  }
+  return {marks:[...byTime.values()].sort((a,b)=>a.time-b.time), legend:lines.filter(Boolean)};
+}
+function clauseFor(text, sym){
+  if(!text) return "";
+  const parts=String(text).split(/(?<=[.;])\s+/);
+  const hit=parts.find(p=>mentions(p, sym));
+  return (hit||"").replace(/^[.;]\s*/,"").trim();
+}
+function makeCaption(sym, levels){
+  const s=(D&&D.status)||{};
+  if(s.chart_caption) return s.chart_caption;
+  const open=(D&&D.positions||[]).find(p=>String(p.symbol||"").toUpperCase()===sym);
+  if(open) return `${sym} is open from ${fmtLevel(open.entry)}. Stop ${fmtLevel(open.stop)}.`;
+  const perp=(perps||[]).find(p=>String(p.asset||p.symbol||"").toUpperCase()===sym);
+  if(perp) return `${sym} ${perp.side||"perp"} is open from ${fmtLevel(perp.entry)}.`;
+  const why=clauseFor(s.current_why, sym) || clauseFor(s.next_step, sym) || clauseFor(s.current_focus, sym);
+  const flat=!(D&&D.positions||[]).length && !(perps||[]).length;
+  if(why){
+    let line=why.replace(/^Next hourly run:\s*/i,"").replace(/\s+/g," ").trim();
+    if(line.length>180) line=line.slice(0,177)+"…";
+    if(flat && !/no trade/i.test(line) && !/no setup/i.test(line) && !/stay flat/i.test(line))
+      return `Watching ${sym}, no trade yet. ${line}`;
+    return line.charAt(0)===line.charAt(0).toUpperCase()?line:`Watching ${sym}. ${line}`;
+  }
+  if(sym==="SOL" && levels && (levels.demand&&levels.demand[0]&&levels.demand[0].low)!=null)
+    return `Watching SOL at the ${fmtLevel(levels.demand[0].low)} support, no trade yet.`;
+  if(flat) return `Watching ${sym}, no trade yet.`;
+  return `Watching ${sym}.`;
+}
+function drawPriceChart(coinMeta, data){
+  if(!ensurePriceChart() || !data || !data.bars || data.bars.length<2) return;
+  const c=tvColors();
+  const bars=data.bars;
+  const last=bars[bars.length-1];
+  const fmt=tvPrecision(last.close);
+  tv.series.applyOptions({priceFormat:{type:"price", precision:fmt.precision, minMove:fmt.minMove}});
+  const key=tv.coin+":"+tv.tf;
+  const wasFitted=tv.fitted===key;
+  tv.series.setData(bars);
+  if(!wasFitted){ tv.chart.timeScale().fitContent(); tv.fitted=key; }
+  clearPriceLines();
+  const levels=mergeLevels(coinMeta.id, computeLevels(data.hourly||data.bars));
+  const legend=[];
+  const add=(price, color, title, style)=>{
+    const row=addPriceLine(price, color, title, style);
+    if(row) legend.push(row);
+  };
+  add(levels.prev_day_high, c.pdh, "PDH", "dashed");
+  add(levels.prev_day_low, c.pdl, "PDL", "dashed");
+  add(levels.week_high, c.week, "Week high", "dotted");
+  add(levels.week_low, c.week, "Week low", "dotted");
+  add(levels.vah, c.vp, "VAH", "dashed");
+  add(levels.poc, c.vp, "POC", "solid");
+  add(levels.val, c.vp, "VAL", "dashed");
+  const ibTag=levels.ib_forming?"IB (forming)":"IB";
+  add(levels.ib_high, c.ib, ibTag+" high", "solid");
+  add(levels.ib_mid, c.ib, ibTag+" mid", "dotted");
+  add(levels.ib_low, c.ib, ibTag+" low", "solid");
+  for(const z of levels.supply||[]){
+    const lo=z.low??z.price, hi=z.high??z.price;
+    const label=z.label||"Supply";
+    if(hi!=null) add(hi, c.supply, label, "dashed");
+    if(lo!=null && lo!==hi) add(lo, c.supply, label+" low", "dashed");
+  }
+  for(const z of levels.demand||[]){
+    const lo=z.low??z.price, hi=z.high??z.price;
+    const label=z.label||"Demand";
+    if(hi!=null && hi!==lo) add(hi, c.demand, label+" high", "dashed");
+    if(lo!=null) add(lo, c.demand, label, "dashed");
+  }
+  const tfMin=tv.tf==="15m"?15:5;
+  const trades=marksAndTradeLines(coinMeta.id, bars, tfMin);
+  try{ tv.series.setMarkers(trades.marks); }catch(e){ try{ tv.series.setMarkers([]); }catch(_){} }
+  legend.push(...trades.legend);
+  $("chartLegend").innerHTML=legend.map(l=>`<span><i style="background:${esc(l.color)}"></i>${esc(l.title)} ${esc(fmtLevel(l.price))}</span>`).join("");
+  $("chartCap").textContent=makeCaption(coinMeta.id, levels);
+  $("priceAge").textContent=tv.lastOk?"updated "+ago(tv.lastOk):"";
+}
+
+async function refreshPriceChart(force){
+  renderCoinTabs();
+  if(document.hidden && !force) return;
+  const coins=chartCoins();
+  const coin=coins.find(c=>c.id===tv.coin)||TV_MAJORS[0];
+  const key=coin.id+":"+tv.tf;
+  const cached=tv.cache[key];
+  if(!force && cached && Date.now()-cached.ts<25000){
+    if(ensurePriceChart()) drawPriceChart(coin, cached);
+    return;
+  }
+  if($("priceAge") && !cached) $("priceAge").textContent="loading…";
+  try{
+    let data;
+    if(coin.kind==="major"||coin.product){
+      data=await loadMajor(coin, tv.tf);
+    }else{
+      const pool=coin.pool|| (coin.mint?await resolvePool(coin.mint):null);
+      if(!pool) throw new Error("no pool");
+      const bars=await fetchGecko(pool, tv.tf);
+      data={bars, hourly:bars};
+    }
+    if(!data.bars||data.bars.length<2) throw new Error("no candles");
+    data.ts=Date.now();
+    tv.cache[key]=data;
+    tv.lastOk=Date.now();
+    if(ensurePriceChart()) drawPriceChart(coin, data);
+  }catch(e){
+    if(cached && ensurePriceChart()) drawPriceChart(coin, cached);
+    else if($("chartCap")) $("chartCap").textContent="Couldn't load the "+coin.id+" chart right now. I'll keep trying.";
+    if($("priceAge")) $("priceAge").textContent="retrying";
+  }
+}
+function bindPriceChart(){
+  const coins=$("coinTabs"), tfs=$("tfTabs");
+  if(coins) coins.addEventListener("click", ev=>{
+    const btn=ev.target.closest("[data-coin]"); if(!btn) return;
+    if(btn.dataset.coin===tv.coin) return;
+    tv.coin=btn.dataset.coin; tv.fitted=null; renderCoinTabs(); refreshPriceChart(true);
+  });
+  if(tfs) tfs.addEventListener("click", ev=>{
+    const btn=ev.target.closest("[data-tf]"); if(!btn) return;
+    if(btn.dataset.tf===tv.tf) return;
+    tv.tf=btn.dataset.tf; tv.fitted=null;
+    tfs.querySelectorAll(".seg").forEach(b=>b.classList.toggle("on", b.dataset.tf===tv.tf));
+    refreshPriceChart(true);
+  });
+  refreshPriceChart(true);
+  setInterval(()=>refreshPriceChart(false), PRICE_MS);
+}
+bindPriceChart();
+
 </script>
 </body>
 </html>
